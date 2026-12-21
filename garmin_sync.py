@@ -178,8 +178,42 @@ def heart_history(api, today: str, old: list, days: int = 30) -> list[dict]:
                 out.append(have[day])
             continue
         bpm = [b for b in (heart_day(resp) or {}).get("v", []) if b]
-        out.append({"day": day, "rest": resp.get("restingHeartRate"), "avg": round(sum(bpm) / len(bpm), 1) if bpm else None})
+        out.append({**have.get(day, {}), "day": day, "rest": resp.get("restingHeartRate"), "avg": round(sum(bpm) / len(bpm), 1) if bpm else None})
     return out
+
+
+def add_day_totals(api, today: str, days: list[dict]) -> list[dict]:
+    """Finished steps, active calories, stress, sleep and HRV for the past days, one request each. What Garmin doesn't send stays as it was."""
+    span = [(date.fromisoformat(today) - timedelta(days=n)).isoformat() for n in (28, 1)]
+    by_day = {}
+
+    def put(day, **values):
+        by_day.setdefault(day, {}).update({k: v for k, v in values.items() if isinstance(v, (int, float)) and v > 0})
+
+    for s in (fetch(api.get_daily_summaries, *span) or {}).get("data") or []:
+        put(s.get("calendarDate"), steps=s.get("totalSteps"), active=s.get("activeKilocalories"), stress=s.get("averageStressLevel"))
+    for s in fetch(api.get_sleep_daily, *span) or []:
+        put(s.get("calendarDate"), sleep=(s.get("values") or {}).get("totalSleepTimeInSeconds"))
+    for s in (fetch(api.get_hrv_data_range, *span) or {}).get("hrvSummaries") or []:
+        put(s.get("calendarDate"), hrv=s.get("lastNightAvg"))
+    have = {d["day"]: d for d in days}
+    return [{"day": d, **have.get(d, {}), **by_day.get(d, {})} for d in sorted(have.keys() | (by_day.keys() - {None}))]
+
+
+def garmin_stats(api, stamp: str) -> dict:
+    """Garmin's Profile page: personal records by Garmin's type number, lifetime totals, and miles run by month."""
+    acts = [a for a in fetch(api.get_activities, 0, 1000) or [] if isinstance(a, dict)]  # shortcut: the newest 1,000, page through them past that
+    months = {}
+    for a in acts:
+        if "running" in ((a.get("activityType") or {}).get("typeKey") or ""):
+            month = (a.get("startTimeLocal") or "")[:7]
+            months[month] = round(months.get(month, 0) + (a.get("distance") or 0))
+    life = fetch(api.get_lifetime_totals) or {}
+    life = (life.get("userMetrics") or [life])[0]
+    records = fetch(api.get_personal_record)
+    return {"stamp": stamp if acts and records and life else None, "records": {str(r["typeId"]): r["value"] for r in records if isinstance(r, dict) and r.get("typeId") and r.get("value")} if isinstance(records, list) else {},
+            "steps": life.get("totalSteps"), "stepsM": life.get("totalDistance"), "days": life.get("totalActiveDays"),
+            "activities": len(acts), "activitiesM": round(sum(a.get("distance") or 0 for a in acts)), "runM": months}
 
 
 def fetch(call, *args):
@@ -200,7 +234,7 @@ def sleep_need(sleep: dict | None) -> dict | None:
             "training": n.get("trainingFeedback"), "hrv": n.get("hrvAdjustment"), "naps": n.get("napAdjustment")}
 
 
-def today_data(api: Garmin, old: list = []) -> dict:
+def today_data(api: Garmin, before: dict = {}) -> dict:
     tz = fetch(api.get_user_timezone)  # Garmin's "today" is in your profile's timezone, not the server's
     today = datetime.now(ZoneInfo(tz)).date().isoformat() if tz else date.today().isoformat()
     sleep = fetch(api.get_sleep_data, today)
@@ -213,7 +247,11 @@ def today_data(api: Garmin, old: list = []) -> dict:
     )
     week_ago = (date.fromisoformat(today) - timedelta(days=7)).isoformat()
     acts = [to_activity(a) for a in fetch(api.get_activities_by_date, week_ago, today) or [] if isinstance(a, dict)]
-    return {**data, "hr": heart_day(fetch(api.get_heart_rates, today)), "hrDays": heart_history(api, today, old),
+    stamp = f"{today} {acts[0].get('id') if acts else ''}"  # these change at most once a day or after an activity
+    stats = before.get("stats") or {}
+    if stats.get("stamp") != stamp:
+        stats = garmin_stats(api, stamp)
+    return {**data, "hr": heart_day(fetch(api.get_heart_rates, today)), "hrDays": add_day_totals(api, today, heart_history(api, today, before.get("hrDays") or [])), "stats": stats,
             "sleepNeed": sleep_need(sleep), "energy": energy_day(fetch(api.get_stress_data, today), fetch(api.get_body_battery_events, today), sleep), "activities": acts, "date": today, "fetchedAt": datetime.now(timezone.utc).isoformat()}
 
 
@@ -245,16 +283,17 @@ def publish(out: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(tokens)  # the library writes refreshed tokens back here; the workflow saves them
     try:
-        old = decrypt(json.loads(Path(out).read_text()), key).get("hrDays", [])
+        before = decrypt(json.loads(Path(out).read_text()), key)
     except Exception:  # first run, or the key was changed: fetch every day again
-        old = []
-    data = today_data(login(str(path), interactive=False), old)
+        before = {}
+    data = today_data(login(str(path), interactive=False), before)
     if os.environ.get("ANTHROPIC_API_KEY"):
         data["anthropicKey"] = os.environ["ANTHROPIC_API_KEY"].strip()  # rides inside the encrypted file, so the phone gets it without typing
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     Path(out).write_text(json.dumps(encrypt(data, key)))
     e = data["energy"]
     print(f"Has stress: {bool(e['stress'])}, Body Battery: {bool(e['battery'])}, events: {len(e['events'])}, past heart rate days: {len(data['hrDays'])}, sleep need: {bool(data['sleepNeed'])}.")
+    print("Past days with " + ", ".join(f"{k}: {sum(k in d for d in data['hrDays'])}" for k in ("steps", "active", "stress", "sleep", "hrv")) + f". Records: {len(data['stats']['records'])}, lifetime steps: {bool(data['stats']['steps'])}.")
     print(f"Published Garmin data and {len(data.get('activities', []))} activities for {data['date']}.")
 
 
