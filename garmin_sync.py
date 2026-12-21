@@ -92,6 +92,8 @@ def to_import(summary: dict, hrv: dict | None, sleep: dict | None, readiness: li
         "minHR": s.get("minHeartRate"),
         "bbHigh": s.get("bodyBatteryHighestValue"),
         "bbLow": s.get("bodyBatteryLowestValue"),
+        "bbCharged": s.get("bodyBatteryChargedValue"),
+        "bbDrained": s.get("bodyBatteryDrainedValue"),
         "sleepScore": ((dto.get("sleepScores") or {}).get("overall") or {}).get("value"),
         "vo2max": vo2,
     }
@@ -166,6 +168,28 @@ def energy_day(stress: dict | None, events: list | None, sleep: dict | None) -> 
     return {"stress": evenly(s.get("stressValuesArray"), 180), "battery": evenly(s.get("bodyBatteryValuesArray"), 180), "events": out}
 
 
+def sleep_levels(sleep: dict | None) -> list[list[int]]:
+    """Last night's stages in order: [start, seconds, 0 deep / 1 light / 2 REM / 3 awake]."""
+    out = []
+    for x in (sleep or {}).get("sleepLevels") or []:
+        try:
+            a, b = (datetime.fromisoformat(x[k].replace("Z", "+00:00")).replace(tzinfo=timezone.utc).timestamp() for k in ("startGMT", "endGMT"))
+            if b > a and int(x["activityLevel"]) in range(4):
+                out.append([int(a), int(b - a), int(x["activityLevel"])])
+        except (KeyError, AttributeError, TypeError, ValueError):
+            continue  # one odd row shouldn't stop the rest
+    return sorted(out)
+
+
+def hrv_status(hrv: dict | None) -> dict | None:
+    """Garmin's HRV Status and the balanced range it's judged against, in ms. None until the watch has a baseline."""
+    h = (hrv or {}).get("hrvSummary") or {}
+    b = h.get("baseline") or {}
+    if not (h.get("status") and b.get("lowUpper") and b.get("balancedLow") and b.get("balancedUpper")):
+        return None
+    return {"status": h["status"], "low": b["lowUpper"], "from": b["balancedLow"], "to": b["balancedUpper"]}
+
+
 def heart_history(api, today: str, old: list, days: int = 30) -> list[dict]:
     """Resting and average heart rate for each past day. Days already in `old` aren't asked for again, except the last 3: the watch may sync late."""
     have = {d["day"]: d for d in old}
@@ -195,7 +219,7 @@ def add_day_totals(api, today: str, days: list[dict]) -> list[dict]:
     for s in fetch(api.get_sleep_daily, *span) or []:
         put(s.get("calendarDate"), sleep=(s.get("values") or {}).get("totalSleepTimeInSeconds"))
     for s in (fetch(api.get_hrv_data_range, *span) or {}).get("hrvSummaries") or []:
-        put(s.get("calendarDate"), hrv=s.get("lastNightAvg"))
+        put(s.get("calendarDate"), hrv=s.get("lastNightAvg"), hrvWeek=s.get("weeklyAvg"))
     have = {d["day"]: d for d in days}
     return [{"day": d, **have.get(d, {}), **by_day.get(d, {})} for d in sorted(have.keys() | (by_day.keys() - {None}))]
 
@@ -238,9 +262,10 @@ def today_data(api: Garmin, before: dict = {}) -> dict:
     tz = fetch(api.get_user_timezone)  # Garmin's "today" is in your profile's timezone, not the server's
     today = datetime.now(ZoneInfo(tz)).date().isoformat() if tz else date.today().isoformat()
     sleep = fetch(api.get_sleep_data, today)
+    hrv = fetch(api.get_hrv_data, today)
     data = to_import(
         fetch(api.get_user_summary, today),
-        fetch(api.get_hrv_data, today),
+        hrv,
         sleep,
         fetch(api.get_training_readiness, today),
         latest_vo2(fetch(api.get_max_metrics_range, (date.fromisoformat(today) - timedelta(days=60)).isoformat(), today)),
@@ -252,7 +277,7 @@ def today_data(api: Garmin, before: dict = {}) -> dict:
     if stats.get("stamp") != stamp:
         stats = garmin_stats(api, stamp)
     return {**data, "hr": heart_day(fetch(api.get_heart_rates, today)), "hrDays": add_day_totals(api, today, heart_history(api, today, before.get("hrDays") or [])), "stats": stats,
-            "sleepNeed": sleep_need(sleep), "energy": energy_day(fetch(api.get_stress_data, today), fetch(api.get_body_battery_events, today), sleep), "activities": acts, "date": today, "fetchedAt": datetime.now(timezone.utc).isoformat()}
+            "sleepNeed": sleep_need(sleep), "sleepLevels": sleep_levels(sleep), "hrvStatus": hrv_status(hrv), "energy": energy_day(fetch(api.get_stress_data, today), fetch(api.get_body_battery_events, today), sleep), "activities": acts, "date": today, "fetchedAt": datetime.now(timezone.utc).isoformat()}
 
 
 def b64url(b: bytes) -> str:
@@ -292,7 +317,7 @@ def publish(out: str) -> None:
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     Path(out).write_text(json.dumps(encrypt(data, key)))
     e = data["energy"]
-    print(f"Has stress: {bool(e['stress'])}, Body Battery: {bool(e['battery'])}, events: {len(e['events'])}, past heart rate days: {len(data['hrDays'])}, sleep need: {bool(data['sleepNeed'])}.")
+    print(f"Has stress: {bool(e['stress'])}, Body Battery: {bool(e['battery'])}, events: {len(e['events'])}, past heart rate days: {len(data['hrDays'])}, sleep need: {bool(data['sleepNeed'])}, sleep stage rows: {len(data['sleepLevels'])}, HRV status: {bool(data['hrvStatus'])}, charged/drained: {'bbCharged' in data and 'bbDrained' in data}.")
     print("Past days with " + ", ".join(f"{k}: {sum(k in d for d in data['hrDays'])}" for k in ("steps", "active", "stress", "sleep", "hrv")) + f". Records: {len(data['stats']['records'])}, lifetime steps: {bool(data['stats']['steps'])}.")
     print(f"Published Garmin data and {len(data.get('activities', []))} activities for {data['date']}.")
 
