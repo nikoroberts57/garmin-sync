@@ -319,8 +319,8 @@ def today_data(api: Garmin, before: dict = {}) -> dict:
         fetch(api.get_training_readiness, today),
         latest_vo2(fetch(api.get_max_metrics_range, (date.fromisoformat(today) - timedelta(days=60)).isoformat(), today)),
     )
-    week_ago = (date.fromisoformat(today) - timedelta(days=7)).isoformat()
-    acts = [to_activity(a) for a in fetch(api.get_activities_by_date, week_ago, today) or [] if isinstance(a, dict)]
+    start = (date.fromisoformat(today) - timedelta(days=90)).isoformat()  # the app's activity timeline
+    acts = [to_activity(a) for a in fetch(api.get_activities_by_date, start, today) or [] if isinstance(a, dict)]
     stamp = f"{today} {acts[0].get('id') if acts else ''}"  # these change at most once a day or after an activity
     stats = before.get("stats") or {}
     if stats.get("stamp") != stamp:
