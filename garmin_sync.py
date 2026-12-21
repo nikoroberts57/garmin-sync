@@ -126,16 +126,60 @@ def to_activity(a: dict) -> dict:
     return {k: (round(v, 2) if isinstance(v, float) else v) for k, v in out.items() if v not in (None, "", [])}
 
 
-def heart_day(resp: dict | None, step: int = 120) -> dict | None:
-    """Garmin's [[ms, bpm], ...] for the day as evenly spaced readings, None where the watch has none."""
-    pts = [(p[0] // 1000, p[1]) for p in (resp or {}).get("heartRateValues") or [] if len(p) > 1 and p[0] and p[1]]
+def evenly(rows: list | None, step: int) -> dict | None:
+    """Garmin's [[ms, value], ...] or [[ms, "status", value, version], ...] as evenly spaced readings, None where the watch has none."""
+    pts = []
+    for ms, *rest in rows or []:
+        v = next((x for x in rest if not isinstance(x, str)), None)
+        if ms and v and v > 0:  # negative means "couldn't measure"
+            pts.append((ms // 1000, v))
     if not pts:
         return None
     t0 = min(t for t, _ in pts)
-    v = [None] * ((max(t for t, _ in pts) - t0) // step + 1)
-    for t, bpm in pts:
-        v[(t - t0) // step] = bpm
-    return {"t0": t0, "step": step, "v": v}
+    out = [None] * ((max(t for t, _ in pts) - t0) // step + 1)
+    for t, v in pts:
+        out[(t - t0) // step] = v
+    return {"t0": t0, "step": step, "v": out}
+
+
+def heart_day(resp: dict | None) -> dict | None:
+    return evenly((resp or {}).get("heartRateValues"), 120)
+
+
+def energy_day(stress: dict | None, events: list | None, sleep: dict | None) -> dict:
+    """Stress and Body Battery through the day, and what Garmin says charged or drained it (sleep, naps, activities)."""
+    out = []
+    for x in events or []:
+        e = (x or {}).get("event") or {}
+        try:
+            start = datetime.fromisoformat(e["eventStartTimeGmt"].replace("Z", "+00:00"))
+            start = start if start.tzinfo else start.replace(tzinfo=timezone.utc)
+            out.append({"type": str(e.get("eventType") or "").upper(), "start": int(start.timestamp()), "sec": e["durationInMilliseconds"] // 1000,
+                        "impact": e.get("bodyBatteryImpact"), "name": x.get("activityName")})
+        except (KeyError, AttributeError, TypeError, ValueError):
+            continue  # one odd event shouldn't stop the rest
+    dto = (sleep or {}).get("dailySleepDTO") or {}
+    a, b = dto.get("sleepStartTimestampGMT"), dto.get("sleepEndTimestampGMT")
+    if a and b and not any(e["type"] == "SLEEP" for e in out):
+        out.append({"type": "SLEEP", "start": a // 1000, "sec": (b - a) // 1000, "impact": None, "name": None})
+    s = stress or {}
+    return {"stress": evenly(s.get("stressValuesArray"), 180), "battery": evenly(s.get("bodyBatteryValuesArray"), 180), "events": out}
+
+
+def heart_history(api, today: str, old: list, days: int = 30) -> list[dict]:
+    """Resting and average heart rate for each past day. Days already in `old` aren't asked for again, except the last 3: the watch may sync late."""
+    have = {d["day"]: d for d in old}
+    out = []
+    for n in range(days, 0, -1):
+        day = (date.fromisoformat(today) - timedelta(days=n)).isoformat()
+        resp = None if n > 3 and day in have else fetch(api.get_heart_rates, day)
+        if resp is None:
+            if day in have:
+                out.append(have[day])
+            continue
+        bpm = [b for b in (heart_day(resp) or {}).get("v", []) if b]
+        out.append({"day": day, "rest": resp.get("restingHeartRate"), "avg": round(sum(bpm) / len(bpm), 1) if bpm else None})
+    return out
 
 
 def fetch(call, *args):
@@ -146,19 +190,31 @@ def fetch(call, *args):
         return None
 
 
-def today_data(api: Garmin) -> dict:
+def sleep_need(sleep: dict | None) -> dict | None:
+    """Garmin's sleep coach for tonight (falls back to last night's), in minutes, with what raised or lowered it."""
+    dto = (sleep or {}).get("dailySleepDTO") or {}
+    n = dto.get("nextSleepNeed") or dto.get("sleepNeed")
+    if not isinstance(n, dict) or not n.get("actual") or not n.get("baseline"):
+        return None
+    return {"baseline": n["baseline"], "need": n["actual"], "history": n.get("sleepHistoryAdjustment"),
+            "training": n.get("trainingFeedback"), "hrv": n.get("hrvAdjustment"), "naps": n.get("napAdjustment")}
+
+
+def today_data(api: Garmin, old: list = []) -> dict:
     tz = fetch(api.get_user_timezone)  # Garmin's "today" is in your profile's timezone, not the server's
     today = datetime.now(ZoneInfo(tz)).date().isoformat() if tz else date.today().isoformat()
+    sleep = fetch(api.get_sleep_data, today)
     data = to_import(
         fetch(api.get_user_summary, today),
         fetch(api.get_hrv_data, today),
-        fetch(api.get_sleep_data, today),
+        sleep,
         fetch(api.get_training_readiness, today),
         latest_vo2(fetch(api.get_max_metrics_range, (date.fromisoformat(today) - timedelta(days=60)).isoformat(), today)),
     )
     week_ago = (date.fromisoformat(today) - timedelta(days=7)).isoformat()
     acts = [to_activity(a) for a in fetch(api.get_activities_by_date, week_ago, today) or [] if isinstance(a, dict)]
-    return {**data, "hr": heart_day(fetch(api.get_heart_rates, today)), "activities": acts, "date": today, "fetchedAt": datetime.now(timezone.utc).isoformat()}
+    return {**data, "hr": heart_day(fetch(api.get_heart_rates, today)), "hrDays": heart_history(api, today, old),
+            "sleepNeed": sleep_need(sleep), "energy": energy_day(fetch(api.get_stress_data, today), fetch(api.get_body_battery_events, today), sleep), "activities": acts, "date": today, "fetchedAt": datetime.now(timezone.utc).isoformat()}
 
 
 def b64url(b: bytes) -> str:
@@ -174,6 +230,13 @@ def encrypt(data: dict, key_b64url: str) -> dict:
     return {"v": 1, "iv": b64url(iv), "ct": b64url(ct)}
 
 
+def decrypt(blob: dict, key_b64url: str) -> dict:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    raw = lambda s: base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+    return json.loads(AESGCM(raw(key_b64url)).decrypt(raw(blob["iv"]), raw(blob["ct"]), None))
+
+
 def publish(out: str) -> None:
     key, tokens = os.environ.get("GARMIN_KEY"), os.environ.get("GARMIN_TOKENS")
     if not key or not tokens:
@@ -181,11 +244,17 @@ def publish(out: str) -> None:
     path = Path(TOKENS).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(tokens)  # the library writes refreshed tokens back here; the workflow saves them
-    data = today_data(login(str(path), interactive=False))
+    try:
+        old = decrypt(json.loads(Path(out).read_text()), key).get("hrDays", [])
+    except Exception:  # first run, or the key was changed: fetch every day again
+        old = []
+    data = today_data(login(str(path), interactive=False), old)
     if os.environ.get("ANTHROPIC_API_KEY"):
         data["anthropicKey"] = os.environ["ANTHROPIC_API_KEY"].strip()  # rides inside the encrypted file, so the phone gets it without typing
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     Path(out).write_text(json.dumps(encrypt(data, key)))
+    e = data["energy"]
+    print(f"Has stress: {bool(e['stress'])}, Body Battery: {bool(e['battery'])}, events: {len(e['events'])}, past heart rate days: {len(data['hrDays'])}, sleep need: {bool(data['sleepNeed'])}.")
     print(f"Published Garmin data and {len(data.get('activities', []))} activities for {data['date']}.")
 
 
