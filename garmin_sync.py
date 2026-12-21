@@ -207,20 +207,26 @@ def heart_history(api, today: str, old: list, days: int = 30) -> list[dict]:
 
 
 def add_day_totals(api, today: str, days: list[dict]) -> list[dict]:
-    """Finished steps, active calories, stress, sleep and HRV for the past days, one request each. What Garmin doesn't send stays as it was."""
+    """Finished steps, active calories, stress, sleep and HRV for the past days. What Garmin doesn't send stays as it was."""
+    have = {d["day"]: d for d in days}
     span = [(date.fromisoformat(today) - timedelta(days=n)).isoformat() for n in (28, 1)]
     by_day = {}
 
     def put(day, **values):
-        by_day.setdefault(day, {}).update({k: v for k, v in values.items() if isinstance(v, (int, float)) and v > 0})
+        if good := {k: v for k, v in values.items() if isinstance(v, (int, float)) and v > 0}:
+            by_day.setdefault(day, {}).update(good)
 
-    for s in (fetch(api.get_daily_summaries, *span) or {}).get("data") or []:
-        put(s.get("calendarDate"), steps=s.get("totalSteps"), active=s.get("activeKilocalories"), stress=s.get("averageStressLevel"))
+    # A day at a time: Garmin's bulk get_daily_summaries came back without usable rows. Saved days aren't asked for again, except the last 3.
+    for n in range(28, 0, -1):
+        day = (date.fromisoformat(today) - timedelta(days=n)).isoformat()
+        if n > 3 and "steps" in have.get(day, {}):
+            continue
+        s = fetch(api.get_user_summary, day) or {}
+        put(day, steps=s.get("totalSteps"), active=s.get("activeKilocalories"), stress=s.get("averageStressLevel"))
     for s in fetch(api.get_sleep_daily, *span) or []:
         put(s.get("calendarDate"), sleep=(s.get("values") or {}).get("totalSleepTimeInSeconds"))
     for s in (fetch(api.get_hrv_data_range, *span) or {}).get("hrvSummaries") or []:
         put(s.get("calendarDate"), hrv=s.get("lastNightAvg"), hrvWeek=s.get("weeklyAvg"))
-    have = {d["day"]: d for d in days}
     return [{"day": d, **have.get(d, {}), **by_day.get(d, {})} for d in sorted(have.keys() | (by_day.keys() - {None}))]
 
 
