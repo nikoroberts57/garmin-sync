@@ -20,7 +20,7 @@ import os
 import secrets
 import subprocess
 import sys
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -46,7 +46,19 @@ def login(tokens: str = TOKENS, interactive: bool = True) -> Garmin:
     return api
 
 
-def to_import(summary: dict, hrv: dict | None, sleep: dict | None, readiness: list | None) -> dict:
+def latest_vo2(metrics) -> float | None:
+    """Garmin's newest running VO2 max from a max-metrics range (it only updates after qualifying runs)."""
+    items = [m for m in (metrics if isinstance(metrics, list) else [metrics]) if isinstance(m, dict)]
+    items.sort(key=lambda m: (m.get("generic") or {}).get("calendarDate") or "")
+    for m in reversed(items):
+        g = m.get("generic") or {}
+        v = g.get("vo2MaxPreciseValue") or g.get("vo2MaxValue")
+        if v:
+            return v
+    return None
+
+
+def to_import(summary: dict, hrv: dict | None, sleep: dict | None, readiness: list | None, vo2: float | None = None) -> dict:
     """Maps Garmin responses to Health Hub's import keys, dropping anything missing."""
     s = summary or {}
     h = (hrv or {}).get("hrvSummary") or {}
@@ -81,6 +93,7 @@ def to_import(summary: dict, hrv: dict | None, sleep: dict | None, readiness: li
         "bbHigh": s.get("bodyBatteryHighestValue"),
         "bbLow": s.get("bodyBatteryLowestValue"),
         "sleepScore": ((dto.get("sleepScores") or {}).get("overall") or {}).get("value"),
+        "vo2max": vo2,
     }
     # Garmin reports "no data" as negative numbers (e.g. stress -1).
     return {k: round(v, 2) for k, v in out.items() if isinstance(v, (int, float)) and v >= 0}
@@ -102,6 +115,7 @@ def today_data(api: Garmin) -> dict:
         fetch(api.get_hrv_data, today),
         fetch(api.get_sleep_data, today),
         fetch(api.get_training_readiness, today),
+        latest_vo2(fetch(api.get_max_metrics_range, (date.fromisoformat(today) - timedelta(days=60)).isoformat(), today)),
     )
     return {**data, "date": today, "fetchedAt": datetime.now(timezone.utc).isoformat()}
 
