@@ -126,6 +126,18 @@ def to_activity(a: dict) -> dict:
     return {k: (round(v, 2) if isinstance(v, float) else v) for k, v in out.items() if v not in (None, "", [])}
 
 
+def heart_day(resp: dict | None, step: int = 120) -> dict | None:
+    """Garmin's [[ms, bpm], ...] for the day as evenly spaced readings, None where the watch has none."""
+    pts = [(p[0] // 1000, p[1]) for p in (resp or {}).get("heartRateValues") or [] if len(p) > 1 and p[0] and p[1]]
+    if not pts:
+        return None
+    t0 = min(t for t, _ in pts)
+    v = [None] * ((max(t for t, _ in pts) - t0) // step + 1)
+    for t, bpm in pts:
+        v[(t - t0) // step] = bpm
+    return {"t0": t0, "step": step, "v": v}
+
+
 def fetch(call, *args):
     try:
         return call(*args)
@@ -146,7 +158,7 @@ def today_data(api: Garmin) -> dict:
     )
     week_ago = (date.fromisoformat(today) - timedelta(days=7)).isoformat()
     acts = [to_activity(a) for a in fetch(api.get_activities_by_date, week_ago, today) or [] if isinstance(a, dict)]
-    return {**data, "activities": acts, "date": today, "fetchedAt": datetime.now(timezone.utc).isoformat()}
+    return {**data, "hr": heart_day(fetch(api.get_heart_rates, today)), "activities": acts, "date": today, "fetchedAt": datetime.now(timezone.utc).isoformat()}
 
 
 def b64url(b: bytes) -> str:
