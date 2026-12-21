@@ -99,6 +99,33 @@ def to_import(summary: dict, hrv: dict | None, sleep: dict | None, readiness: li
     return {k: round(v, 2) for k, v in out.items() if isinstance(v, (int, float)) and v >= 0}
 
 
+def to_activity(a: dict) -> dict:
+    """One Garmin activity, trimmed to what the app shows (times local, distance m, duration s)."""
+    sets = [x for x in a.get("summarizedExerciseSets") or [] if isinstance(x, dict)]
+    out = {
+        "id": str(a.get("activityId") or ""),
+        "name": a.get("activityName"),
+        "type": (a.get("activityType") or {}).get("typeKey") or "other",
+        "start": a.get("startTimeLocal"),
+        "sec": a.get("duration"),
+        "m": a.get("distance"),
+        "kcal": a.get("calories"),
+        "avgHR": a.get("averageHR"),
+        "maxHR": a.get("maxHR"),
+        "elev": a.get("elevationGain"),
+        "aerobicTE": a.get("aerobicTrainingEffect"),
+        "anaerobicTE": a.get("anaerobicTrainingEffect"),
+        "load": a.get("activityTrainingLoad"),
+        "sets": a.get("activeSets") or a.get("totalSets"),
+        "reps": a.get("totalReps"),
+        "exercises": [
+            {"name": (x.get("subCategory") or x.get("category") or "Exercise").replace("_", " ").title(), "sets": x.get("sets"), "reps": x.get("reps")}
+            for x in sets
+        ],
+    }
+    return {k: (round(v, 2) if isinstance(v, float) else v) for k, v in out.items() if v not in (None, "", [])}
+
+
 def fetch(call, *args):
     try:
         return call(*args)
@@ -117,7 +144,9 @@ def today_data(api: Garmin) -> dict:
         fetch(api.get_training_readiness, today),
         latest_vo2(fetch(api.get_max_metrics_range, (date.fromisoformat(today) - timedelta(days=60)).isoformat(), today)),
     )
-    return {**data, "date": today, "fetchedAt": datetime.now(timezone.utc).isoformat()}
+    week_ago = (date.fromisoformat(today) - timedelta(days=7)).isoformat()
+    acts = [to_activity(a) for a in fetch(api.get_activities_by_date, week_ago, today) or [] if isinstance(a, dict)]
+    return {**data, "activities": acts, "date": today, "fetchedAt": datetime.now(timezone.utc).isoformat()}
 
 
 def b64url(b: bytes) -> str:
@@ -141,9 +170,11 @@ def publish(out: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(tokens)  # the library writes refreshed tokens back here; the workflow saves them
     data = today_data(login(str(path), interactive=False))
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        data["anthropicKey"] = os.environ["ANTHROPIC_API_KEY"].strip()  # rides inside the encrypted file, so the phone gets it without typing
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     Path(out).write_text(json.dumps(encrypt(data, key)))
-    print(f"Published {len(data) - 2} Garmin values for {data['date']}.")
+    print(f"Published Garmin data and {len(data.get('activities', []))} activities for {data['date']}.")
 
 
 def copy(text: str) -> None:

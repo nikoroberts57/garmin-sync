@@ -31,6 +31,7 @@ jobs:
         env:
           GARMIN_TOKENS: ${{ secrets.GARMIN_TOKENS }}
           GARMIN_KEY: ${{ secrets.GARMIN_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }} # optional: sent to the phone inside the encrypted file
 
       # Garmin refreshes the login now and then; store the new one so the next run still works.
       - name: Save refreshed Garmin login
