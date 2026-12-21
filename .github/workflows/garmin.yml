@@ -1,0 +1,48 @@
+name: Garmin sync
+
+on:
+  schedule:
+    - cron: "17 * * * *" # hourly (GitHub may run it a few minutes late)
+  workflow_dispatch: # "Run workflow" button for testing
+
+permissions:
+  contents: write # to commit the encrypted data file
+
+concurrency: garmin-sync
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - run: pip install --quiet garminconnect cryptography
+
+      - name: Fetch, encrypt and save today's Garmin data
+        run: python garmin_sync.py --publish data/garmin.json
+        env:
+          GARMIN_TOKENS: ${{ secrets.GARMIN_TOKENS }}
+          GARMIN_KEY: ${{ secrets.GARMIN_KEY }}
+
+      # Garmin refreshes the login now and then; store the new one so the next run still works.
+      - name: Save refreshed Garmin login
+        env:
+          GH_TOKEN: ${{ secrets.SECRETS_PAT }}
+          OLD: ${{ secrets.GARMIN_TOKENS }}
+        run: |
+          new="$HOME/.garminconnect/garmin_tokens.json"
+          if [ "$(printf '%s' "$OLD" | sha256sum)" = "$(sha256sum < "$new")" ]; then exit 0; fi
+          if [ -z "$GH_TOKEN" ]; then echo "::warning::Garmin login was refreshed but SECRETS_PAT is not set, so it wasn't saved."; exit 0; fi
+          gh secret set GARMIN_TOKENS < "$new"
+
+      - name: Commit the encrypted file if it changed
+        run: |
+          git config user.name "garmin-sync"
+          git config user.email "garmin-sync@users.noreply.github.com"
+          git add data/garmin.json
+          git diff --cached --quiet || (git commit -m "Update Garmin data" && git push)
