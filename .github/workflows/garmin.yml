@@ -2,7 +2,10 @@ name: Garmin sync
 
 on:
   schedule:
-    - cron: "17 * * * *" # hourly (GitHub may run it a few minutes late)
+    # Times are UTC. Every 15 min from 5 to 11 AM US Eastern so data lands soon after you wake, hourly otherwise.
+    # GitHub may start a run a few minutes late.
+    - cron: "*/15 10-15 * * *"
+    - cron: "17 0-9,16-23 * * *"
   workflow_dispatch: # "Run workflow" button for testing
 
 permissions:

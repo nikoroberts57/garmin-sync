@@ -73,6 +73,14 @@ def to_import(summary: dict, hrv: dict | None, sleep: dict | None, readiness: li
         "bodyBattery": s.get("bodyBatteryMostRecentValue"),
         "stress": s.get("averageStressLevel"),
         "garminReadiness": (readiness or [{}])[0].get("score") if readiness else None,
+        # Garmin counts vigorous minutes double toward the weekly 150.
+        "intensityMinutes": (s.get("moderateIntensityMinutes") or 0) + 2 * (s.get("vigorousIntensityMinutes") or 0)
+        if s.get("moderateIntensityMinutes") is not None or s.get("vigorousIntensityMinutes") is not None else None,
+        "maxHR": s.get("maxHeartRate"),
+        "minHR": s.get("minHeartRate"),
+        "bbHigh": s.get("bodyBatteryHighestValue"),
+        "bbLow": s.get("bodyBatteryLowestValue"),
+        "sleepScore": ((dto.get("sleepScores") or {}).get("overall") or {}).get("value"),
     }
     # Garmin reports "no data" as negative numbers (e.g. stress -1).
     return {k: round(v, 2) for k, v in out.items() if isinstance(v, (int, float)) and v >= 0}
