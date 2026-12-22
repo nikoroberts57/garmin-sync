@@ -25,12 +25,14 @@ import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
+from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 from garminconnect import Garmin, GarminConnectAuthenticationError, GarminConnectConnectionError, GarminConnectTooManyRequestsError
 
 TOKENS = "~/.garminconnect/garmin_tokens.json"
 APP_URL = "https://niko57.expo.app"
+PUSH_URL = "https://better-garmin-push.niko57.workers.dev"  # the notification sender (push-worker); src/push.ts has it too
 
 
 def login(tokens: str = TOKENS, interactive: bool = True) -> Garmin:
@@ -384,6 +386,25 @@ def cloud_login(path: Path, file: Path, lock: str) -> Garmin:
     return api
 
 
+def tell_sender(data: dict, key: str, url: str = PUSH_URL) -> None:
+    """Gives the notification sender today's sleep score, Body Battery and steps, but only for someone who turned notifications on."""
+    def post(body: dict) -> bool:
+        req = Request(f"{url}/garmin", json.dumps({"person": login_key(key, "notifications"), **body}).encode(), {"Content-Type": "application/json", "User-Agent": "garmin-sync"})
+        with urlopen(req, timeout=15) as r:
+            return json.load(r).get("on") is True
+
+    if not url:
+        return
+    try:
+        on = post({})
+        if on:
+            hours = data.get("sleepHours")
+            post({"data": {"day": data["date"], "sleep": data.get("sleepScore"), "hours": hours and hours / 3600, "battery": data.get("bodyBattery"), "steps": data.get("steps")}})
+    except Exception as e:  # also a 404, for someone without notifications; the sync itself worked
+        on = getattr(e, "code", type(e).__name__)
+    print(f"Notifications: {on}.")
+
+
 def publish(out: str) -> None:
     file, key = os.environ.get("LOGIN_FILE"), os.environ.get("GARMIN_KEY", "").strip()
     tokens = os.environ.get("GARMIN_TOKENS") or (file and os.environ.get("GARMIN_PASSWORD"))
@@ -413,6 +434,7 @@ def publish(out: str) -> None:
     print(f"Has stress: {bool(e['stress'])}, Body Battery: {bool(e['battery'])}, events: {len(e['events'])}, past heart rate days: {len(data['hrDays'])}, sleep need: {bool(data['sleepNeed'])}, sleep stage rows: {len(data['sleepLevels'])}, HRV status: {bool(data['hrvStatus'])}, charged/drained: {'bbCharged' in data and 'bbDrained' in data}.")
     print("Past days with " + ", ".join(f"{k}: {sum(k in d for d in data['hrDays'])}" for k in ("steps", "active", "stress", "high", "resp", "sleep", "score", "hrv")) + f". Records: {len(data['stats']['records'])}, lifetime steps: {bool(data['stats']['steps'])}.")
     print("Detail screens: " + ", ".join(f"{k}: {bool(v)}" for k, v in data["more"].items()) + ".")
+    tell_sender(data, key)
     print(f"Published Garmin data and {len(data.get('activities', []))} activities for {data['date']}.")
 
 
