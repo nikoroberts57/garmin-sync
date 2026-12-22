@@ -156,6 +156,19 @@ def heart_day(resp: dict | None) -> dict | None:
     return evenly((resp or {}).get("heartRateValues"), 120)
 
 
+def during(days: list, raw: dict) -> dict | None:
+    """The heart rate readings taken during one activity, out of whole days of them."""
+    try:
+        start, sec = datetime.fromisoformat(raw["startTimeGMT"]).replace(tzinfo=timezone.utc).timestamp(), raw.get("elapsedDuration") or raw["duration"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    for d in days:
+        if d and d["t0"] <= start < d["t0"] + len(d["v"]) * d["step"]:  # shortcut: one that passes midnight stops there
+            i = int(-(-(start - d["t0"]) // d["step"]))
+            v = d["v"][i:int((start + sec - d["t0"]) // d["step"]) + 1]
+            return {"t0": d["t0"] + i * d["step"], "step": d["step"], "v": v} if sum(1 for b in v if b) >= 3 else None
+
+
 def energy_day(stress: dict | None, events: list | None, sleep: dict | None) -> dict:
     """Stress and Body Battery through the day, and what Garmin says charged or drained it (sleep, naps, activities)."""
     out = []
@@ -237,8 +250,8 @@ def day_more(summary, steps, floors, resp, hrv, sleep, fitness, status) -> dict:
     }
 
 
-def heart_history(api, today: str, old: list, days: int = 30) -> list[dict]:
-    """Resting and average heart rate for each past day. Days already in `old` aren't asked for again, except the last 3: the watch may sync late."""
+def heart_history(api, today: str, old: list, days: int = 30, readings: list | None = None) -> list[dict]:
+    """Resting and average heart rate for each past day; the days asked for are also added in full to `readings`. Days already in `old` aren't asked for again, except the last 3: the watch may sync late."""
     have = {d["day"]: d for d in old}
     out = []
     for n in range(days, 0, -1):
@@ -248,7 +261,9 @@ def heart_history(api, today: str, old: list, days: int = 30) -> list[dict]:
             if day in have:
                 out.append(have[day])
             continue
-        bpm = [b for b in (heart_day(resp) or {}).get("v", []) if b]
+        full = heart_day(resp)
+        (readings if readings is not None else []).append(full)
+        bpm = [b for b in (full or {}).get("v", []) if b]
         out.append({**have.get(day, {}), "day": day, "rest": resp.get("restingHeartRate"), "avg": round(sum(bpm) / len(bpm), 1) if bpm else None})
     return out
 
@@ -329,12 +344,16 @@ def today_data(api: Garmin, before: dict = {}) -> dict:
         latest_vo2(fetch(api.get_max_metrics_range, (date.fromisoformat(today) - timedelta(days=60)).isoformat(), today)),
     )
     start = (date.fromisoformat(today) - timedelta(days=90)).isoformat()  # the app's activity timeline
-    acts = [to_activity(a) for a in fetch(api.get_activities_by_date, start, today) or [] if isinstance(a, dict)]
+    readings = [heart_day(fetch(api.get_heart_rates, today))]
+    past = heart_history(api, today, before.get("hrDays") or [], readings=readings)
+    saved = {a["id"]: a["hr"] for a in before.get("activities") or [] if a.get("id") and a.get("hr")}  # Garmin is only asked for the last days' readings again
+    raws = [a for a in fetch(api.get_activities_by_date, start, today) or [] if isinstance(a, dict)]
+    acts = [{**to_activity(a), **({"hr": hr} if (hr := during(readings, a) or saved.get(str(a.get("activityId")))) else {})} for a in raws]
     stamp = f"{today} {acts[0].get('id') if acts else ''}"  # these change at most once a day or after an activity
     stats = before.get("stats") or {}
     if stats.get("stamp") != stamp:
         stats = garmin_stats(api, stamp)
-    return {**data, "hr": heart_day(fetch(api.get_heart_rates, today)), "hrDays": add_day_totals(api, today, heart_history(api, today, before.get("hrDays") or [])), "stats": stats,
+    return {**data, "hr": readings[0], "hrDays": add_day_totals(api, today, past), "stats": stats,
             "sleepNeed": sleep_need(sleep), "sleepLevels": sleep_levels(sleep), "hrvStatus": hrv_status(hrv), "energy": energy_day(fetch(api.get_stress_data, today), fetch(api.get_body_battery_events, today), sleep), "activities": acts,
             "more": day_more(summary, fetch(api.get_steps_data, today), fetch(api.get_floors, today), fetch(api.get_respiration_data, today), hrv, sleep, fetch(api.get_fitnessage_data, today), fetch(api.get_health_status, today)), "date": today, "fetchedAt": datetime.now(timezone.utc).isoformat()}
 
