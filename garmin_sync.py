@@ -62,6 +62,12 @@ def latest_vo2(metrics) -> float | None:
     return None
 
 
+def intensity(s: dict) -> int | None:
+    """Garmin counts vigorous minutes double toward the weekly 150."""
+    moderate, vigorous = s.get("moderateIntensityMinutes"), s.get("vigorousIntensityMinutes")
+    return None if moderate is None and vigorous is None else (moderate or 0) + 2 * (vigorous or 0)
+
+
 def to_import(summary: dict, hrv: dict | None, sleep: dict | None, readiness: list | None, vo2: float | None = None) -> dict:
     """Maps Garmin responses to Health Hub's import keys, dropping anything missing."""
     s = summary or {}
@@ -89,9 +95,7 @@ def to_import(summary: dict, hrv: dict | None, sleep: dict | None, readiness: li
         "bodyBattery": s.get("bodyBatteryMostRecentValue"),
         "stress": s.get("averageStressLevel"),
         "garminReadiness": (readiness or [{}])[0].get("score") if readiness else None,
-        # Garmin counts vigorous minutes double toward the weekly 150.
-        "intensityMinutes": (s.get("moderateIntensityMinutes") or 0) + 2 * (s.get("vigorousIntensityMinutes") or 0)
-        if s.get("moderateIntensityMinutes") is not None or s.get("vigorousIntensityMinutes") is not None else None,
+        "intensityMinutes": intensity(s),
         "maxHR": s.get("maxHeartRate"),
         "minHR": s.get("minHeartRate"),
         "bbHigh": s.get("bodyBatteryHighestValue"),
@@ -260,14 +264,15 @@ def add_day_totals(api, today: str, days: list[dict]) -> list[dict]:
             by_day.setdefault(day, {}).update(good)
 
     # A day at a time: Garmin's bulk get_daily_summaries came back without usable rows. Saved days aren't asked for again, except the last 3.
+    fresh = 3 if any("intensity" in d for d in days) else 7  # once, to fill in this week for a file from before it was saved
     for n in range(28, 0, -1):
         day = (date.fromisoformat(today) - timedelta(days=n)).isoformat()
-        if n > 3 and "high" in have.get(day, {}):
+        if n > fresh and "high" in have.get(day, {}):
             continue
         s = fetch(api.get_user_summary, day) or {}
         put(day, steps=s.get("totalSteps"), active=s.get("activeKilocalories"), stress=s.get("averageStressLevel"),
             high=s.get("maxHeartRate"), floors=s.get("floorsAscended"), resting=s.get("bmrKilocalories"), resp=s.get("avgWakingRespirationValue"),
-            bbHigh=s.get("bodyBatteryHighestValue"), bbLow=s.get("bodyBatteryLowestValue"))
+            bbHigh=s.get("bodyBatteryHighestValue"), bbLow=s.get("bodyBatteryLowestValue"), intensity=intensity(s))
     for s in fetch(api.get_sleep_daily, *span) or []:
         v = s.get("values") or {}
         put(s.get("calendarDate"), sleep=v.get("totalSleepTimeInSeconds"), score=v.get("sleepScore"), respSleep=v.get("respiration"))
