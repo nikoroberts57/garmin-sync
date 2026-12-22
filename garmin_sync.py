@@ -7,14 +7,16 @@ On your PC:
 On GitHub (the workflow runs this every hour):
     python garmin_sync.py --publish data/garmin.json
     Needs GARMIN_TOKENS (the saved Garmin login) and GARMIN_KEY (the encryption key).
+    Repos set up from the app (LOGIN_FILE is set) can use GARMIN_EMAIL and GARMIN_PASSWORD instead of GARMIN_TOKENS.
 
-Your password is typed here once and never saved; Garmin issues a login token instead.
+On your PC your password is typed once and never saved; Garmin issues a login token instead.
 The published file is encrypted (AES-256-GCM); only a device with the key can read it.
 Uses the unofficial python-garminconnect library, so Garmin changes can break it.
 """
 
 import base64
 import getpass
+import hmac
 import json
 import os
 import secrets
@@ -25,7 +27,7 @@ from pathlib import Path
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-from garminconnect import Garmin, GarminConnectAuthenticationError
+from garminconnect import Garmin, GarminConnectAuthenticationError, GarminConnectConnectionError, GarminConnectTooManyRequestsError
 
 TOKENS = "~/.garminconnect/garmin_tokens.json"
 APP_URL = "https://niko57.expo.app"
@@ -350,18 +352,59 @@ def decrypt(blob: dict, key_b64url: str) -> dict:
     return json.loads(AESGCM(raw(key_b64url)).decrypt(raw(blob["iv"]), raw(blob["ct"]), None))
 
 
+def login_key(key: str, secret: str) -> str:
+    """The saved login's own key. The phone's key alone opens the health data, but not the Garmin account."""
+    return b64url(hmac.digest(base64.urlsafe_b64decode(key + "=" * (-len(key) % 4)), secret.encode(), "sha256"))
+
+
+def cloud_login(path: Path, file: Path, lock: str) -> Garmin:
+    """Signs in on GitHub with the login saved in the repo, or the email and password when someone taps Run workflow.
+    Scheduled runs never try the password: repeated failures could lock the Garmin account."""
+    try:
+        path.write_text(json.dumps(decrypt(json.loads(file.read_text()), lock)))
+    except Exception:  # first run, or the password or key was changed
+        path.write_text(os.environ.get("GARMIN_TOKENS") or "")
+    manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+
+    def code():
+        raise SystemExit("Garmin asked for a verification code, which this sync can't enter. Accounts with two-step verification need the PC setup.")
+
+    email, password = (os.environ.get(k, "").strip("\r\n ") for k in ("GARMIN_EMAIL", "GARMIN_PASSWORD"))
+    api = Garmin(email, password, prompt_mfa=code) if manual and email and password else Garmin()
+    try:
+        api.login(str(path))
+    except GarminConnectTooManyRequestsError:
+        raise SystemExit("Garmin is turning away sign-ins right now. Wait an hour, then tap Run workflow once.") from None
+    except (GarminConnectAuthenticationError, FileNotFoundError):
+        raise SystemExit("Garmin didn't accept the login. Check GARMIN_EMAIL and GARMIN_PASSWORD, then tap Run workflow." if manual else "Not signed in to Garmin. Tap Run workflow to sign in.") from None
+    except GarminConnectConnectionError:
+        raise SystemExit("Couldn't reach Garmin, or it blocked the sign-in from GitHub. Wait an hour, then tap Run workflow once.") from None
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(json.dumps(encrypt(json.loads(path.read_text()), lock)))
+    return api
+
+
 def publish(out: str) -> None:
-    key, tokens = os.environ.get("GARMIN_KEY"), os.environ.get("GARMIN_TOKENS")
+    file, key = os.environ.get("LOGIN_FILE"), os.environ.get("GARMIN_KEY", "").strip()
+    tokens = os.environ.get("GARMIN_TOKENS") or (file and os.environ.get("GARMIN_PASSWORD"))
+    if file and not (key and tokens) and os.environ.get("GITHUB_EVENT_NAME") == "schedule":
+        return print("Setup isn't finished yet, so there is nothing to sync.")  # not an error, or GitHub emails about it every run
     if not key or not tokens:
-        raise SystemExit("GARMIN_KEY and GARMIN_TOKENS must be set (GitHub repo secrets).")
+        raise SystemExit("Add the GitHub secrets first: GARMIN_KEY, GARMIN_EMAIL and GARMIN_PASSWORD." if file else "GARMIN_KEY and GARMIN_TOKENS must be set (GitHub repo secrets).")
     path = Path(TOKENS).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(tokens)  # the library writes refreshed tokens back here; the workflow saves them
+    if not file:
+        path.write_text(tokens)  # the library writes refreshed tokens back here; the workflow saves them
     try:
         before = decrypt(json.loads(Path(out).read_text()), key)
     except Exception:  # first run, or the key was changed: fetch every day again
         before = {}
-    data = today_data(login(str(path), interactive=False), before)
+    lock = login_key(key, os.environ.get("GARMIN_PASSWORD") or tokens) if file else ""
+    api = cloud_login(path, Path(file), lock) if file else login(str(path), interactive=False)
+    saved = path.read_text()
+    data = today_data(api, before)
+    if file and path.read_text() != saved:  # Garmin refreshed the login on the way
+        Path(file).write_text(json.dumps(encrypt(json.loads(path.read_text()), lock)))
     if os.environ.get("ANTHROPIC_API_KEY"):
         data["anthropicKey"] = os.environ["ANTHROPIC_API_KEY"].strip()  # rides inside the encrypted file, so the phone gets it without typing
     Path(out).parent.mkdir(parents=True, exist_ok=True)
